@@ -37,6 +37,7 @@ typedef struct ThreadAttr {
     uint32_t magic;
     int detached, policy, prio, inherit;
     uint64_t stack, guard, affinity;
+    uintptr_t stack_addr; /* lowest stack address; set by scePthreadAttrGet from a live thread */
     struct ThreadAttr *next;
 } ThreadAttr;
 typedef struct GuestThread {
@@ -52,6 +53,8 @@ typedef struct GuestThread {
     uint64_t os_tid;  /* freeze report: matches the OS thread list */
     uint32_t fp_mxcsr; uint16_t fp_x87cw; /* the creator's FP control: see host_start */
     RuntimeWait wait; /* freeze report: what the thread is blocked on */
+    uintptr_t stack_low; uint64_t stack_size; /* the stack the guest code runs on (GC scanning) */
+    int32_t raise_pending; /* a raise this thread runs in its next wait slice (runtime_raise_poll) */
 #ifdef _WIN32
     tlg_jmp_buf exit_jump; /* no SEH unwinding through guest frames */
 #else
@@ -168,6 +171,21 @@ static GuestThread *new_thread(void) {
 static void publish(GuestThread *t) {
     pthread_mutex_lock(&lock); t->next=threads; threads=t; pthread_mutex_unlock(&lock);
 }
+/* Stack of the calling host thread, for threads whose stack the runtime did not allocate. */
+static void record_host_stack(GuestThread *t) {
+#ifdef _WIN32
+    ULONG_PTR low=0, high=0;
+    GetCurrentThreadStackLimits(&low,&high);
+    t->stack_low=(uintptr_t)low; t->stack_size=(uint64_t)(high-low);
+#else
+    pthread_attr_t attr;
+    void *low=NULL; size_t size=0;
+    if (!pthread_getattr_np(pthread_self(),&attr)) {
+        if (!pthread_attr_getstack(&attr,&low,&size)) { t->stack_low=(uintptr_t)low; t->stack_size=size; }
+        pthread_attr_destroy(&attr);
+    }
+#endif
+}
 /* Host threads that call into guest code without being created by the guest
  * (the main thread, test threads) get a record on first use. */
 GuestThread *runtime_thread_current(void) {
@@ -176,7 +194,7 @@ GuestThread *runtime_thread_current(void) {
     if (!t) { fputs("Cannot allocate guest thread\n",stderr); exit(1); }
     t->host=pthread_self(); t->host_owned=1;
     snprintf(t->name,sizeof(t->name),"host");
-    attach(t); publish(t);
+    attach(t); record_host_stack(t); publish(t);
     return t;
 }
 /* Host threads that call guest code (HLE decoders invoking guest callbacks) need
@@ -449,6 +467,9 @@ static ABI int32_t attr_get(void *thread,ThreadAttr **out) {
     ThreadAttr *next=a->next;
     *a=t->attr; a->magic=ATTR_MAGIC; a->next=next;
     a->detached=t->detached;
+    /* As FreeBSD's pthread_attr_get_np: the stack the thread really has (Mono's GC scans it). */
+    a->stack_addr=t->stack_low;
+    if (t->stack_size) a->stack=t->stack_size;
     return 0;
 }
 static ABI int32_t attr_set_stack(ThreadAttr **slot,uint64_t size) {
@@ -525,6 +546,7 @@ void runtime_set_thread_start_hook(void (*hook)(void)) { thread_start_hook=hook;
 static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
+    if (!t->stack_low) record_host_stack(t);
     if (thread_start_hook) thread_start_hook();
     /* The creator's SSE (MXCSR) and x87 control words, as FreeBSD's libthr gives a new thread
      * and as Linux happens to copy them on clone. Windows starts every thread at its defaults:
@@ -560,7 +582,10 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     pthread_attr_setstacksize(&host,stack_bytes);
 #else
     void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
-    if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
+    if (stack_memory) {
+        pthread_attr_setstack(&host,stack_memory,stack_bytes);
+        t->stack_low=(uintptr_t)stack_memory; t->stack_size=stack_bytes;
+    }
     else pthread_attr_setstacksize(&host,stack_bytes);
 #endif
     publish(t);
@@ -596,9 +621,12 @@ static ABI int32_t thread_detach(GuestThread *t) {
     if (!t->host_owned) pthread_detach(t->host);
     return 0;
 }
+static void (*thread_exit_hook)(void);
+void runtime_set_thread_exit_hook(void (*hook)(void)) { thread_exit_hook=hook; }
 static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     GuestThread *t=runtime_thread_current();
     if (t->host_owned) { fputs("STOP: pthread_exit on host-owned/main thread\n",stderr); exit(21); }
+    if (thread_exit_hook) thread_exit_hook(); /* pthread cleanup handlers, on the guest frames */
     t->result=value;
     /* No host unwinder: guest frames have no registered FDEs. */
     exit_longjmp(t);
@@ -661,6 +689,114 @@ static ABI int32_t posix_create(GuestThread **t,ThreadAttr **a,GuestEntry e,void
 static ABI int32_t posix_create_name(GuestThread **t,ThreadAttr **a,GuestEntry e,void *arg,const char *name) { return posix(create(t,a,e,arg,name)); }
 static ABI int32_t posix_join(GuestThread *t,void **r) { return posix(thread_join(t,r)); }
 
+/* ---- KoB (Mono, Unity player): stack bounds, scheduling parameters, POSIX variants ---- */
+void runtime_thread_set_stack(void *low,uint64_t size) {
+    GuestThread *t=runtime_thread_current();
+    t->stack_low=(uintptr_t)low; t->stack_size=size;
+}
+int runtime_thread_host(const void *handle,uint64_t *os_tid,void *host) {
+    GuestThread *t=find_thread((void *)handle);
+    if (!t || t->finished) return 0;
+    if (os_tid) *os_tid=t->os_tid;
+    if (host) memcpy(host,&t->host,sizeof(t->host));
+    return 1;
+}
+/* Raises left for blocked threads (runtime.h). The runner is set once, when the game installs
+ * its handler; the flag is claimed with an exchange, so either the raiser (redirecting a thread
+ * that runs guest code) or the thread itself (in a wait slice) runs a raise, never both. */
+static void (*raise_runner)(void);
+void runtime_raise_set_runner(void (*runner)(void)) { __atomic_store_n(&raise_runner,runner,__ATOMIC_RELEASE); }
+int runtime_raise_sliced(void) { return __atomic_load_n(&raise_runner,__ATOMIC_ACQUIRE)!=NULL; }
+int runtime_raise_poll(void) {
+    GuestThread *t=current;
+    void (*runner)(void)=__atomic_load_n(&raise_runner,__ATOMIC_ACQUIRE);
+    if (!runner || !t || !__atomic_load_n(&t->raise_pending,__ATOMIC_ACQUIRE)) return 0;
+    if (!__atomic_exchange_n(&t->raise_pending,0,__ATOMIC_ACQ_REL)) return 0;
+    runner();
+    return 1;
+}
+int runtime_raise_pending(void) {
+    GuestThread *t=current;
+    return t && __atomic_load_n(&t->raise_pending,__ATOMIC_ACQUIRE);
+}
+int32_t *runtime_raise_flag(const void *handle) {
+    GuestThread *t=find_thread((void *)handle);
+    return t && !t->finished ? &t->raise_pending : NULL;
+}
+int runtime_raise_slice(struct timespec *slice,const struct timespec *end) {
+    clock_gettime(CLOCK_REALTIME,slice);
+    uint64_t ns=(uint64_t)slice->tv_nsec+(uint64_t)RUNTIME_RAISE_SLICE_MS*1000000;
+    slice->tv_sec+=(time_t)(ns/1000000000);
+    slice->tv_nsec=(long)(ns%1000000000);
+    if (end && (end->tv_sec<slice->tv_sec || (end->tv_sec==slice->tv_sec && end->tv_nsec<=slice->tv_nsec))) {
+        *slice=*end;
+        return 1;
+    }
+    return 0;
+}
+static void raise_nap(uint64_t ns) {
+#ifdef _WIN32
+    compat_sleep_ns(ns);
+#else
+    struct timespec t={.tv_sec=(time_t)(ns/1000000000),.tv_nsec=(long)(ns%1000000000)};
+    while (nanosleep(&t,&t) && errno==EINTR) {}
+#endif
+}
+void runtime_raise_sleep_ns(uint64_t ns) {
+    if (!runtime_raise_sliced()) { raise_nap(ns); return; }
+    const uint64_t slice=(uint64_t)RUNTIME_RAISE_SLICE_MS*1000000;
+    for (;;) {
+        runtime_raise_poll();
+        if (ns<=slice) { raise_nap(ns); break; }
+        raise_nap(slice);
+        ns-=slice;
+    }
+    runtime_raise_poll();
+}
+/* scePthreadAttrGetstack / Getstackaddr: the lowest address (0 unless the attribute came
+ * from scePthreadAttrGet) and the size. */
+static ABI int32_t attr_get_stack_bounds(ThreadAttr **slot,void **address,uint64_t *size) {
+    ThreadAttr *a=find_attr(slot);
+    if (!a || !address || !size) return ERR(22);
+    *address=(void *)a->stack_addr; *size=a->stack; return 0;
+}
+static ABI int32_t attr_get_stack_addr(ThreadAttr **slot,void **address) {
+    ThreadAttr *a=find_attr(slot);
+    if (!a || !address) return ERR(22);
+    *address=(void *)a->stack_addr; return 0;
+}
+/* struct sched_param is one int, the priority. */
+static ABI int32_t thread_get_schedparam(GuestThread *t,int *policy,int *param) {
+    if (!find_thread(t)) return ERR(3);
+    if (!policy || !param) return ERR(22);
+    *policy=t->attr.policy; *param=t->attr.prio; return 0;
+}
+static ABI int32_t thread_set_schedparam(GuestThread *t,int policy,const int *param) {
+    if (!find_thread(t)) return ERR(3);
+    if (!param || policy<1 || policy>3) return ERR(22);
+    t->attr.policy=policy; t->attr.prio=*param;
+    apply_prio(t->os_tid,*param);
+    return 0;
+}
+/* Deferred cancellation is not delivered: the thread keeps running (the player cancels
+ * threads only while it shuts down). */
+static ABI int32_t posix_cancel(GuestThread *t) {
+    if (!find_thread(t)) return 3; /* ESRCH */
+    printf("Runtime: pthread_cancel('%s'): cancellation is not delivered, the thread keeps running\n",t->name);
+    return 0;
+}
+static ABI int32_t posix_detach(GuestThread *t) { return posix(thread_detach(t)); }
+static ABI int32_t posix_attr_get_detach(ThreadAttr **a,int *s) { return posix(attr_get_detach(a,s)); }
+static ABI int32_t posix_get_schedparam(GuestThread *t,int *policy,int *param) { return posix(thread_get_schedparam(t,policy,param)); }
+static ABI int32_t posix_set_schedparam(GuestThread *t,int policy,const int *param) { return posix(thread_set_schedparam(t,policy,param)); }
+static const RuntimeExport kob_exports[]={
+    {"scePthreadAttrGetstack",attr_get_stack_bounds}, {"scePthreadAttrGetstackaddr",attr_get_stack_addr},
+    {"scePthreadGetschedparam",thread_get_schedparam}, {"scePthreadSetschedparam",thread_set_schedparam},
+    {"pthread_getschedparam",posix_get_schedparam}, {"pthread_setschedparam",posix_set_schedparam},
+    {"pthread_cancel",posix_cancel}, {"pthread_detach",posix_detach},
+    {"pthread_attr_getdetachstate",posix_attr_get_detach}, {"pthread_equal",thread_equal},
+};
+
 uintptr_t runtime_thread_resolve(const char *name) {
     static const struct { const char *nid; void *fn; } table[]={
         {"aI+OeCz8xrQ#libkernel",thread_self}, {"EotR8a3ASf4#libkernel",thread_self},
@@ -687,7 +823,7 @@ uintptr_t runtime_thread_resolve(const char *name) {
     };
     for (size_t i=0;i<sizeof(table)/sizeof(*table);++i)
         if (!strcmp(name,table[i].nid)) return (uintptr_t)table[i].fn;
-    return 0;
+    return RUNTIME_LOOKUP(kob_exports,name);
 }
 void runtime_thread_report(void) {
     pthread_mutex_lock(&lock);

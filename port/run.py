@@ -183,7 +183,7 @@ def main():
         sys.exit(20)
     missing = parse_cpu_features(features.stdout)
 
-    game = Path(env.get('TLG_GAME_DIR', PORT.parent / 'game' / 'CUSA00223'))
+    game = Path(env.get('KOB_GAME_DIR') or env.get('TLG_GAME_DIR') or PORT.parent / 'game' / 'CUSA08054')
     if not (game / 'eboot.bin').is_file():
         fail(f'No eboot.bin in {game} (set TLG_GAME_DIR).')
     original_game = game.resolve()
@@ -194,8 +194,8 @@ def main():
     mod_view = game if game.resolve() != original_game else None
     try:
         run_script('prepare.py', game, '--out', out)
-        run_script('link_libc.py', game, '--out', out)
-        run_script('link_modules.py', game, '--out', out)
+        # Knights of Britannia: all of its modules, the plugins started on demand (link_kob.py).
+        run_script('link_kob.py', game, '--out', out)
         # A failed rewrite prints its reason and the game starts without the table.
         isa_args = []
         red_zone = red_zone_wanted(env)
@@ -223,6 +223,8 @@ def main():
         # image readbacks fix its corrupted textures.
         env.setdefault('TLG_UPSCALER', 'none')
         env.setdefault('TLG_READBACK_LINEAR', '1')
+        # The game window's title: the game's own name, then the port's author (as the launcher).
+        env.setdefault('TLG_WINDOW_TITLE_SUFFIX', ' - Everton1989')
         if patched:
             # The patch notes give the direct memory and VBlank rate the selected patches need.
             names = selected_patches(profile[1], profile[2], env.get('TLG_PATCHES', ''), env.get('TLG_PATCHES_ONLY') == '1')

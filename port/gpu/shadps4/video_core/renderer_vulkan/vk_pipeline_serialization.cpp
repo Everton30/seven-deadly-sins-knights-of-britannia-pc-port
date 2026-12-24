@@ -1565,6 +1565,40 @@ void PipelineCache::PumpWarmUp() {
     Storage::DataBase::Instance().FinishPreload();
 }
 
+// tlg: preload_shaders: the game has not started yet (the presenter is created before it), so
+// nothing draws and this thread can pump the warm-up as the GPU thread would. A warm-up that stops
+// moving for 30 s (a driver stuck on one pipeline) is left to finish in the background, as before.
+void PipelineCache::FinishWarmUp(const std::function<void(u32 done, u32 total)>& progress) {
+    if (!background) {
+        return; // nothing cached yet
+    }
+    auto& warm = *background;
+    const auto started = std::chrono::steady_clock::now();
+    auto moved = started;
+    u32 last_done = 0;
+    while (!warm.finished) {
+        PumpWarmUp();
+        const u32 done = warm.done + warm.pool->failed;
+        const u32 total = std::max(warm.total.load(), done);
+        const auto now = std::chrono::steady_clock::now();
+        if (done != last_done || warm.reading) {
+            last_done = done;
+            moved = now;
+        } else if (now - moved > std::chrono::seconds(30)) {
+            std::printf("Pipeline warm-up: no progress for 30 s at %u of %u: the game starts, the "
+                        "rest loads in the background\n",
+                        done, total);
+            return;
+        }
+        if (progress) {
+            progress(done, total);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::printf("Pipeline warm-up: finished before the game started (%.2f s waited)\n",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+}
+
 void PipelineCache::StopWarmUp() {
     if (!background) {
         return;

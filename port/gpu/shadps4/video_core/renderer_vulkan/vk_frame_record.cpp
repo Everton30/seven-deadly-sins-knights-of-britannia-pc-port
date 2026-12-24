@@ -111,6 +111,7 @@ const char* Kind(PM4ItOpcode opcode) {
         return "draw";
     case PM4ItOpcode::DrawIndirect:
     case PM4ItOpcode::DrawIndirectMulti:
+    case PM4ItOpcode::DrawIndirectCountMulti:
         return "draw_indirect";
     case PM4ItOpcode::DrawIndexIndirect:
     case PM4ItOpcode::DrawIndexIndirectMulti:
@@ -370,6 +371,7 @@ void FrameRecord::Packet(int queue, const void* header_ptr, const AmdGpu::Regs* 
     case PM4ItOpcode::DrawIndirectMulti:
     case PM4ItOpcode::DrawIndexIndirect:
     case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndirectCountMulti:
     case PM4ItOpcode::DrawIndexIndirectCountMulti:
     case PM4ItOpcode::DispatchDirect:
     case PM4ItOpcode::DispatchIndirect:

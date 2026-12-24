@@ -32,7 +32,12 @@
 #define ERR_INVALID_HANDLE ((int32_t)0x80920003)
 #define ERR_ALREADY_OPENED ((int32_t)0x80920004)
 #define ERR_NOT_INITIALIZED ((int32_t)0x80920005)
+/* The standard port (type 0) and the special port (type 2), which is the same controller here.
+ * Unity's PS4 player opens both for each user, compares their device classes and closes the
+ * special one when they match (Knights of Britannia): refusing the second open left it reading
+ * an unset handle, so no input ever reached the game. */
 #define PAD_HANDLE 1
+#define PAD_SPECIAL_HANDLE 2
 
 enum {
     BTN_L3=0x2, BTN_R3=0x4, BTN_OPTIONS=0x8, BTN_UP=0x10, BTN_RIGHT=0x20, BTN_DOWN=0x40, BTN_LEFT=0x80,
@@ -70,7 +75,13 @@ _Static_assert(__builtin_offsetof(PadData,timestamp)==80,"OrbisPadData timestamp
 _Static_assert(sizeof(ControllerInfo)==28,"OrbisPadControllerInformation layout");
 
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-static int initialized, opened, sdl_ready;
+static int initialized, sdl_ready;
+static int opened; /* bit 0: standard port open, bit 1: special port open */
+static int port_bit(int32_t handle) { return handle==PAD_HANDLE ? 1 : handle==PAD_SPECIAL_HANDLE ? 2 : 0; }
+static int handle_open(int32_t handle) {
+    const int bit=port_bit(handle);
+    return bit && (__atomic_load_n(&opened,__ATOMIC_ACQUIRE) & bit);
+}
 static SDL_Gamepad *gamepad;
 static size_t reads;
 static uint8_t connected_count;
@@ -816,20 +827,24 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
     if (user!=1) return ERR_INVALID_ARG;
     if (type!=0 && type!=2) return ERR_INVALID_ARG; /* standard / special port */
     if (index) return ERR_INVALID_ARG;
+    const int bit=type==2 ? 2 : 1;
     pthread_mutex_lock(&lock);
-    int already=opened; opened=1;
+    int already=opened & bit;
+    __atomic_or_fetch(&opened,bit,__ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock);
     if (already) { if (runtime_verbose()) puts("Verbose: scePadOpen refused: already open"); return ERR_ALREADY_OPENED; }
-    puts("Runtime: pad opened for user 1 (SDL gamepad or keyboard)");
-    return PAD_HANDLE;
+    if (bit==1) puts("Runtime: pad opened for user 1 (SDL gamepad or keyboard)");
+    else puts("Runtime: pad special port opened for user 1 (the same controller, standard class)");
+    return bit==1 ? PAD_HANDLE : PAD_SPECIAL_HANDLE;
 }
 static ABI int32_t pad_close(int32_t handle) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    if (runtime_verbose()) puts("Verbose: scePadClose");
-    opened=0; return 0;
+    if (!handle_open(handle)) return ERR_INVALID_HANDLE;
+    if (runtime_verbose()) printf("Verbose: scePadClose(%d)\n",(int)handle);
+    __atomic_and_fetch(&opened,~port_bit(handle),__ATOMIC_RELEASE);
+    return 0;
 }
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
+    if (!handle_open(handle)) return ERR_INVALID_HANDLE;
     if (!data) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
     sample(data); ++reads;
@@ -838,13 +853,13 @@ static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
 }
 /* Buffered read: the port samples once per call, so one entry is returned. */
 static ABI int32_t pad_read(int32_t handle, PadData *data, int32_t count) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
+    if (!handle_open(handle)) return ERR_INVALID_HANDLE;
     if (!data || count<1 || count>64) return ERR_INVALID_ARG;
     pad_read_state(handle,data);
     return 1;
 }
 static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
+    if (!handle_open(handle)) return ERR_INVALID_HANDLE;
     if (!info) return ERR_INVALID_ARG;
     memset(info,0,sizeof(*info));
     info->pixel_density=44.86f; info->resolution_x=1920; info->resolution_y=943;
@@ -857,7 +872,7 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
     return 0;
 }
 static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
+    if (!handle_open(handle)) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
     SDL_Gamepad *g=current_gamepad();
@@ -865,11 +880,11 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     pthread_mutex_unlock(&lock);
     return 0;
 }
-static ABI int32_t pad_ok_handle(int32_t handle) { return handle==PAD_HANDLE && opened ? 0 : ERR_INVALID_HANDLE; }
+static ABI int32_t pad_ok_handle(int32_t handle) { return handle_open(handle) ? 0 : ERR_INVALID_HANDLE; }
 static ABI int32_t pad_ok_handle_flag(int32_t handle, uint8_t flag) { (void)flag; return pad_ok_handle(handle); }
 
 static ABI int32_t pad_light_bar(int32_t handle, const uint8_t *rgb) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
+    if (!handle_open(handle)) return ERR_INVALID_HANDLE;
     (void)rgb; return 0;
 }
 static const RuntimeExport exports[]={

@@ -32,6 +32,8 @@ void UpdateTextInput(SDL_Window* window);
 void SetLoading(bool active, u32 done, u32 total);
 /// The loading screen says the shaders are being compiled (first-run compilation), with the time left.
 void SetLoadingCompile(bool compile);
+/// The loading screen says the game waits for the shader cache (preload_shaders), with the time left.
+void SetLoadingPreload(bool preload);
 /// Background cache warm-up: a small corner note while the game runs; `total` 0 hides it.
 void SetBackgroundLoading(u32 done, u32 total);
 

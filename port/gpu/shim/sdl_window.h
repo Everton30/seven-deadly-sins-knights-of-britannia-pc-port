@@ -42,6 +42,8 @@ private:
     std::mutex text_mutex;
     bool text_requested{}, text_active{};
     int display_mode = -1; ///< applied TlgSettings display mode (window thread)
+    bool filled_by_hand = false; ///< X11 without a window manager: full screen by size (window thread)
+    int windowed_w = 0, windowed_h = 0; ///< the size to go back to then
     void ApplyDisplayMode(int mode);
     int text_state{};
     std::string text, text_prompt, base_title;

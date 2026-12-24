@@ -4,6 +4,7 @@
 #include "tlg_overlay.h"
 #include "tlg_png.h"
 #include "tlg_settings.h"
+#include "tlg_graphics.h"
 #include <cstdlib>
 #include <cstdio>
 #include <fstream>
@@ -404,6 +405,16 @@ extern "C" void tlggpu_set_wait_hooks(TlgGpuWaitBegin begin, TlgGpuWaitEnd end) 
 
 extern "C" void tlggpu_note_open(const char* guest_path) {
     TlgRegion::NoteOpen(guest_path);
+}
+
+extern "C" const char* tlggpu_render_resolution(void) {
+    const auto& names = TlgGraphics::Resolutions;
+    const int index = std::clamp(TlgSettings::Get().startup_render_resolution, 0, int(names.size()) - 1);
+    return names[index].data(); // string literals: terminated
+}
+
+extern "C" void tlggpu_render_resolution_offered(int offered) {
+    TlgSettings::Get().render_resolution_offered = offered != 0;
 }
 
 extern "C" void tlggpu_frame_counters(TlgGpuFrameCounters* out) {

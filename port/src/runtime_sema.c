@@ -96,7 +96,22 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,u
         struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
         runtime_wait_begin(timeout ? "semaphore (timed)" : "semaphore",(const void *)(uintptr_t)id,s->name,NULL,frame);
         while (!w.done) {
-            int e=timeout ? pthread_cond_timedwait(&w.event,&lock,&end) : pthread_cond_wait(&w.event,&lock);
+            int e;
+            if (runtime_raise_sliced()) {
+                /* A raise for this thread (runtime.h) runs between slices, without the lock; the
+                   waiter stays queued meanwhile, so a signal that comes in is not lost. */
+                uint64_t slice=now_ns()+(uint64_t)RUNTIME_RAISE_SLICE_MS*1000000;
+                int last=timeout && deadline<=slice;
+                if (last) slice=deadline;
+                struct timespec until={.tv_sec=(time_t)(slice/1000000000),.tv_nsec=(long)(slice%1000000000)};
+                e=pthread_cond_timedwait(&w.event,&lock,&until);
+                if (e==ETIMEDOUT && !last) e=0;
+                if (!w.done) {
+                    pthread_mutex_unlock(&lock);
+                    runtime_raise_poll();
+                    pthread_mutex_lock(&lock);
+                }
+            } else e=timeout ? pthread_cond_timedwait(&w.event,&lock,&end) : pthread_cond_wait(&w.event,&lock);
             if (e==ETIMEDOUT && !w.done) {
                 Waiter **p=&s->first;
                 while (*p!=&w) p=&(*p)->next;

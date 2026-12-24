@@ -268,6 +268,12 @@ void WindowSDL::ApplyDisplayMode(int mode) {
     display_mode = mode;
     if (mode == TlgGraphics::Windowed) {
         SDL_SetWindowFullscreen(window, false);
+        if (filled_by_hand) { // see below
+            filled_by_hand = false;
+            SDL_SetWindowBordered(window, true);
+            SDL_SetWindowSize(window, windowed_w, windowed_h);
+            SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
     } else {
         const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window));
         const bool exclusive = mode == TlgGraphics::Fullscreen && desktop;
@@ -277,6 +283,26 @@ void WindowSDL::ApplyDisplayMode(int mode) {
         SDL_SetWindowFullscreen(window, true);
     }
     SDL_SyncWindow(window);
+#ifndef _WIN32
+    // tlg: X11 leaves full screen to the window manager. Without one (or with one that ignores the
+    // request) the window kept its opening size, in a corner of the screen: fill the display by hand.
+    SDL_Rect screen{};
+    int w = 0, h = 0;
+    if (mode != TlgGraphics::Windowed && SDL_GetDisplayBounds(SDL_GetDisplayForWindow(window), &screen) &&
+        SDL_GetWindowSize(window, &w, &h) && (w < screen.w || h < screen.h)) {
+        if (!filled_by_hand) {
+            windowed_w = w;
+            windowed_h = h;
+        }
+        filled_by_hand = true;
+        SDL_SetWindowBordered(window, false);
+        SDL_SetWindowPosition(window, screen.x, screen.y);
+        SDL_SetWindowSize(window, screen.w, screen.h);
+        SDL_SyncWindow(window);
+        SDL_GetWindowSize(window, &w, &h);
+        std::printf("Window: full screen by size, %dx%d (the window manager did not do it)\n", w, h);
+    }
+#endif
     std::printf("Window: %s\n", TlgGraphics::DisplayModeNames[mode]);
 }
 

@@ -12,10 +12,14 @@ port/src/*
 !port/src/runtime_tlg.c
 !port/src/runtime_gr2*.c
 !port/src/runtime_infamous*.c
+!port/src/runtime_kob*
+!port/src/runtime_games_none.c
 # Patches de FPS e afins de cada jogo / per-game patch tables
 !port/scripts/tlg_*
 !port/scripts/gr2_*
 !port/scripts/infamous_*
+!port/scripts/kob_*
+!port/scripts/link_kob.py
 
 # Loader, link, scripts de preparação / loader and link scripts
 port/scripts/*
@@ -50,6 +54,8 @@ port/tools/*
 !port/tools/shader_index.py
 !port/tools/controller_guides/*
 !port/tests/test_orb_multiplier.cpp
+!port/tests/test_kob.c
+!port/tests/kob_headless_stubs.c
 !port/tests/test_xpps_*
 !port/tests/test_shader_index.py
 !port/tests/test_qt_*
@@ -76,6 +82,11 @@ port/packaging/*
 !port/packaging/icon/*
 !port/packaging/README-player.md
 !port/packaging/windows/*.rc
+!port/packaging/windows/kob_*
+!port/packaging/windows/package_kob.sh
+!port/packaging/linux/kob_*
+!port/packaging/linux/package_kob.sh
+!port/packaging/linux/fonts/*
 !port/packaging/launcher.spec
 
 # Ferramentas genéricas do repositório / generic repo tools

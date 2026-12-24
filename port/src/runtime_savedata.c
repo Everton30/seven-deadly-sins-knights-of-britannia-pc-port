@@ -259,6 +259,52 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     pthread_mutex_unlock(&lock);
     return r;
 }
+/* Readers of what save_set_param and save_icon wrote (Knights of Britannia's SavedGames.prx shows
+ * the save's title, date and icon). Types as in save_set_param, plus 5 = MTIME. */
+static ABI int32_t save_get_param(const MountPoint *point, uint32_t type, void *buffer, uint64_t size,
+                                  uint64_t *got) {
+    if (!initialized) return ERR_NOT_INITIALIZED;
+    if (!buffer) return ERR_PARAMETER;
+    pthread_mutex_lock(&lock);
+    int slot=slot_of(point);
+    if (slot<0) { pthread_mutex_unlock(&lock); return ERR_NOT_MOUNTED; }
+    Param p; read_param(slots[slot].meta,&p);
+    pthread_mutex_unlock(&lock);
+    const void *from=NULL; uint64_t n=0;
+    switch (type) {
+    case 0: from=&p; n=sizeof(p); break;                                   /* ALL */
+    case 1: from=p.title; n=strnlen(p.title,sizeof(p.title)-1)+1; break;
+    case 2: from=p.subtitle; n=strnlen(p.subtitle,sizeof(p.subtitle)-1)+1; break;
+    case 3: from=p.detail; n=strnlen(p.detail,sizeof(p.detail)-1)+1; break;
+    case 4: from=&p.user_param; n=4; break;
+    case 5: from=&p.mtime; n=8; break;
+    default: return ERR_PARAMETER;
+    }
+    if (size<n) {
+        if (type==0 || type==4 || type==5) return ERR_PARAMETER;
+        n=size; /* strings are cut to the buffer, still terminated */
+    }
+    memcpy(buffer,from,(size_t)n);
+    if (type>=1 && type<=3 && n) ((char *)buffer)[n-1]=0;
+    if (got) *got=n;
+    return 0;
+}
+static ABI int32_t save_load_icon(const MountPoint *point, Icon *icon) {
+    if (!initialized) return ERR_NOT_INITIALIZED;
+    if (!icon || !icon->buffer) return ERR_PARAMETER;
+    pthread_mutex_lock(&lock);
+    int slot=slot_of(point);
+    char path[720]="";
+    if (slot>=0) snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
+    pthread_mutex_unlock(&lock);
+    if (slot<0) return ERR_NOT_MOUNTED;
+    FILE *f=fopen(path,"rb");
+    if (!f) return ERR_NOT_FOUND;
+    size_t n=fread((void *)icon->buffer,1,(size_t)icon->buffer_size,f);
+    fclose(f);
+    icon->data_size=n;
+    return 0;
+}
 static ABI int32_t save_delete(const Delete *d) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!d || !d->dir || !valid_name(d->dir->data,sizeof(d->dir->data))) return ERR_PARAMETER;
@@ -411,6 +457,7 @@ static const RuntimeExport exports[]={
     {"sceSaveDataInitialize3",save_initialize}, {"sceSaveDataTerminate",save_terminate},
     {"sceSaveDataMount",save_mount}, {"sceSaveDataMount2",save_mount2}, {"sceSaveDataUmount",save_umount},
     {"sceSaveDataSetParam",save_set_param}, {"sceSaveDataSaveIcon",save_icon}, {"sceSaveDataDelete",save_delete},
+    {"sceSaveDataGetParam",save_get_param}, {"sceSaveDataLoadIcon",save_load_icon},
     {"sceSaveDataDirNameSearch",save_search},
     {"sceSaveDataSetupSaveDataMemory",memory_setup}, {"sceSaveDataGetSaveDataMemory",memory_get},
     {"sceSaveDataSetSaveDataMemory",memory_set},

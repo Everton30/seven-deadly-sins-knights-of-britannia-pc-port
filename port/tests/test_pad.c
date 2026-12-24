@@ -56,6 +56,19 @@ int main(void) {
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,"0x1d50/0x6189");
     assert(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMEPAD));
     assert(pad_init()==0 && pad_open(1,0,0,NULL)==1);
+    /* Unity's PS4 player (Knights of Britannia) opens the special port of the same user too,
+     * compares the device classes and closes it when they match; the standard port stays open. */
+    {
+        assert(pad_open(1,2,0,NULL)==PAD_SPECIAL_HANDLE);
+        ControllerInfo standard, special;
+        assert(pad_info(PAD_HANDLE,&standard)==0 && pad_info(PAD_SPECIAL_HANDLE,&special)==0);
+        assert(standard.device_class==special.device_class && special.connected);
+        assert(pad_open(1,2,0,NULL)==ERR_ALREADY_OPENED && pad_open(1,0,0,NULL)==ERR_ALREADY_OPENED);
+        assert(pad_close(PAD_SPECIAL_HANDLE)==0 && pad_close(PAD_SPECIAL_HANDLE)==ERR_INVALID_HANDLE);
+        PadData state;
+        assert(pad_read(PAD_HANDLE,&state,64)==1 && state.connected);
+        assert(pad_read(PAD_SPECIAL_HANDLE,&state,64)==ERR_INVALID_HANDLE && pad_read(7,&state,1)==ERR_INVALID_HANDLE);
+    }
 
     /* A click without a touch surface (Back, Tab, Backspace, the pad file) plays like a finger:
      * the touch comes first, the button CLICK_LEAD_US later, and the touch stays CLICK_TAIL_US

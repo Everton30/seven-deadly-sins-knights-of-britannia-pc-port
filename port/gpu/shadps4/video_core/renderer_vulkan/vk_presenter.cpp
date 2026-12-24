@@ -229,6 +229,29 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     const char* background_warmup = std::getenv("TLG_BACKGROUND_WARMUP");
     if ((!background_warmup || *background_warmup != '0') &&
         rasterizer->GetPipelineCache().StartBackgroundWarmUp()) {
+        // tlg: preload_shaders (menu, tlg.ini, TLG_PRELOAD_SHADERS): the game starts once that
+        // load is over, behind the loading screen, so nothing already cached compiles in game.
+        if (TlgSettings::Get().preload_shaders.load(std::memory_order_relaxed)) {
+            auto last = std::chrono::steady_clock::time_point{};
+            bool shown = false;
+            rasterizer->GetPipelineCache().FinishWarmUp([&](u32 done, u32 total) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last < std::chrono::milliseconds(100)) {
+                    return;
+                }
+                last = now;
+                if (!shown) {
+                    shown = true;
+                    TlgOverlay::SetLoadingPreload(true);
+                }
+                TlgOverlay::SetLoading(true, done, total);
+                PresentLoadingFrame();
+            });
+            if (shown) {
+                TlgOverlay::SetLoadingPreload(false);
+                TlgOverlay::SetLoading(false, 0, 0);
+            }
+        }
         return;
     }
     TlgOverlay::SetLoading(true, 0, 0);

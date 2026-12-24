@@ -285,6 +285,9 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (save) return save;
     uintptr_t file = runtime_file_resolve(name);
     if (file) return file;
+    /* KoB (CUSA08054): devices, NP, sockets, Mono's libkernel, the module loader, exceptions. */
+    uintptr_t kob = runtime_kob_resolve(name);
+    if (kob) return kob;
     /* Before runtime_tlg: its Audio3d entries are placeholders kept for TLG-only builds. */
     uintptr_t gr2_audio3d = runtime_gr2_audio3d_resolve(name);
     if (gr2_audio3d) return gr2_audio3d;

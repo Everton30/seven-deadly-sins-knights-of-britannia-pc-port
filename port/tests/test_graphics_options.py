@@ -23,6 +23,10 @@ class GraphicsOptionsTest(unittest.TestCase):
         self.assertEqual(options, {'render_resolution': 'native', 'engine_fps': '120', 'deferred_readback': '1',
                                    'stale_readback': '1', 'async_shaders': '1'})
 
+    def test_900p_is_kept(self):
+        # Knights of Britannia renders at it itself (src/runtime_kob_loader.c).
+        self.assertEqual(g.startup_options({'render_resolution': '900p'})['render_resolution'], '900p')
+
     def test_write_keys_keeps_other_lines(self):
         self.ini.write_text('# comment\nshow_fps=1\nengine_fps=60\n', encoding='utf-8')
         g.write_keys(self.ini, {'engine_fps': '240', 'vsync': '0'})

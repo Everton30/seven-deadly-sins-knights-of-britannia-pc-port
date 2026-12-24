@@ -3,6 +3,7 @@
 
 #include "video_core/amdgpu/tlg_amd_1d.h"
 #include "tlg_toggles.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -378,7 +379,29 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
         const auto view_id = backing->image_view_ids[backing->last_view];
         return (*slot_image_views)[view_id];
     }
-    const auto view_id = slot_image_views->insert(runtime->GetInstance(), view_info, *this);
+    // tlg: the Vulkan view keeps to the image's own levels and layers. A guest view matched to a
+    // smaller cached image (Knights of Britannia) asked past them: an invalid view, which some
+    // drivers reject or crash on. The guest's range stays the lookup key.
+    ImageViewInfo host_info = view_info;
+    auto& range = host_info.range;
+    const u32 total_levels = std::max<u32>(info.resources.levels, 1);
+    const u32 total_layers = std::max<u32>(info.resources.layers, 1);
+    range.base.level = std::min(range.base.level, total_levels - 1);
+    range.base.layer = std::min(range.base.layer, total_layers - 1);
+    range.extent.levels = std::clamp(range.extent.levels, 1u, total_levels - range.base.level);
+    range.extent.layers = std::clamp(range.extent.layers, 1u, total_layers - range.base.layer);
+    if (range != view_info.range) {
+        static std::atomic<int> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "tlg: view levels {}+{} layers {}+{} past a {}x{} image with {} levels "
+                        "and {} layers: clamped",
+                        view_info.range.base.level, view_info.range.extent.levels,
+                        view_info.range.base.layer, view_info.range.extent.layers,
+                        info.size.width, info.size.height, total_levels, total_layers);
+        }
+    }
+    const auto view_id = slot_image_views->insert(runtime->GetInstance(), host_info, *this);
     backing->image_view_infos.emplace_back(view_info);
     backing->image_view_ids.emplace_back(view_id);
     return (*slot_image_views)[view_id];
@@ -389,6 +412,37 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                         std::optional<SubresourceRange> subres_range) {
     auto& last_state = backing->state;
     auto& subresource_states = backing->subresource_states;
+
+    // tlg: a range past the image's own levels or layers (Knights of Britannia: a guest view
+    // matched to a smaller cached image) indexed past subresource_states and stopped the port on
+    // the assertion below. It is clamped to the subresources the image has; a range left with
+    // none needs no barrier, one left covering the whole image is a full transition.
+    const u32 total_levels = info.resources.levels, total_layers = info.resources.layers;
+    if (subres_range) {
+        auto& range = *subres_range;
+        const u64 want_levels = u64(range.base.level) + range.extent.levels;
+        const u64 want_layers = u64(range.base.layer) + range.extent.layers;
+        if (want_levels > total_levels || want_layers > total_layers) {
+            static std::atomic<int> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "tlg: barrier range levels {}+{} layers {}+{} past a {}x{} image with "
+                            "{} levels and {} layers: clamped",
+                            range.base.level, range.extent.levels, range.base.layer,
+                            range.extent.layers, info.size.width, info.size.height, total_levels,
+                            total_layers);
+            }
+            const u32 level_end = u32(std::min<u64>(want_levels, total_levels));
+            const u32 layer_end = u32(std::min<u64>(want_layers, total_layers));
+            range.base.level = std::min(range.base.level, level_end);
+            range.base.layer = std::min(range.base.layer, layer_end);
+            range.extent.levels = level_end - range.base.level;
+            range.extent.layers = layer_end - range.base.layer;
+            if (!range.extent.levels || !range.extent.layers) {
+                return;
+            }
+        }
+    }
 
     const bool needs_partial_transition =
         subres_range &&
@@ -407,9 +461,13 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
     }
     memo.valid = false;
     if (needs_partial_transition || partially_transited) {
+        const size_t num_subresources = size_t(info.resources.levels) * info.resources.layers;
         if (!partially_transited) {
-            subresource_states.resize(info.resources.levels * info.resources.layers);
+            subresource_states.resize(num_subresources);
             std::fill(subresource_states.begin(), subresource_states.end(), last_state);
+        } else if (subresource_states.size() < num_subresources) {
+            // tlg: never index past the states (the same assertion below stopped the port).
+            subresource_states.resize(num_subresources, last_state);
         }
 
         // In case of partial transition, we need to change the specified subresources only.
@@ -419,12 +477,12 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
             needs_partial_transition
                 ? std::ranges::views::iota(subres_range->base.level,
                                            subres_range->base.level + subres_range->extent.levels)
-                : std::views::iota(0u, info.resources.levels);
+                : std::views::iota(0u, total_levels);
         const auto layers =
             needs_partial_transition
                 ? std::ranges::views::iota(subres_range->base.layer,
                                            subres_range->base.layer + subres_range->extent.layers)
-                : std::views::iota(0u, info.resources.layers);
+                : std::views::iota(0u, total_layers);
 
         for (u32 mip : mips) {
             for (u32 layer : layers) {

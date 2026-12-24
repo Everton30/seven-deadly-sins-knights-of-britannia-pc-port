@@ -709,7 +709,47 @@ static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, in
 static ABI int32_t batch_map(BatchEntry *entries, int count, int *processed) {
     return batch_map2(entries,count,processed,MAP_FIXED_FLAG);
 }
+/* ---- KoB (Unity player, Mono) ---- */
+/* sceKernelDirectMemoryQuery: the allocation holding `offset`, or with flags 1 the first one
+ * after it (shadPS4's contract); EACCES when there is none. */
+typedef struct { uint64_t start, end; int32_t type, pad; } DirectQueryInfo;
+static ABI int32_t direct_query(int64_t offset, int flags, DirectQueryInfo *info, uint64_t info_size) {
+    if (!info || info_size<sizeof(uint64_t)*2+sizeof(int32_t) || offset<0) return INVALID;
+    read_lock();
+    int found=-1;
+    for (int i=0;i<LIMIT;++i) {
+        if (!blocks[i].used) continue;
+        if ((uint64_t)offset>=blocks[i].start && (uint64_t)offset-blocks[i].start<blocks[i].size) { found=i; break; }
+        if ((flags & 1) && blocks[i].start>(uint64_t)offset && (found<0 || blocks[i].start<blocks[found].start)) found=i;
+    }
+    if (found>=0) {
+        info->start=blocks[found].start; info->end=blocks[found].start+blocks[found].size;
+        info->type=blocks[found].type;
+    }
+    read_unlock();
+    return found>=0 ? 0 : ACCESS;
+}
+/* POSIX mprotect: guest mappings change as sceKernelMprotect; elsewhere (thread stacks the runtime
+ * allocated, the image) the request is accepted unchanged: Mono only guards its stacks with it. */
+static ABI int32_t posix_mprotect(const void *address, uint64_t size, int prot) {
+    uintptr_t start=(uintptr_t)address & ~(uintptr_t)(PAGE-1);
+    uintptr_t end=(uintptr_t)address+align_up(size,PAGE);
+    write_lock();
+    int inside=covered(start,end,0);
+    int32_t result=inside ? protect_locked((uintptr_t)address,size,prot & 7,-1) : 0;
+    write_unlock();
+    if (inside) flush_hooks();
+    else {
+        static int logged;
+        if (!__atomic_exchange_n(&logged,1,__ATOMIC_RELAXED))
+            printf("Runtime: mprotect(%p, %#llx, %d) outside guest mappings: accepted, protection unchanged\n",
+                   address,(unsigned long long)size,prot);
+    }
+    if (result) { *runtime_errno()=(int32_t)((uint32_t)result & 0xffff); return -1; }
+    return 0;
+}
 static const RuntimeExport exports[]={
+    {"sceKernelDirectMemoryQuery",direct_query}, {"mprotect",posix_mprotect},
     {"mmap",posix_mmap}, {"msync",posix_msync},
     {"sceKernelGetDirectMemorySize",direct_size}, {"sceKernelAllocateDirectMemory",direct_allocate},
     {"sceKernelMapDirectMemory",direct_map}, {"sceKernelMapNamedDirectMemory",direct_map_named},

@@ -145,6 +145,18 @@ class ReadBootLinkedTests(unittest.TestCase):
         self.assertEqual(len(image), 0x3000)
         self.assertEqual((image[:6], image[0x1000:0x1004]), (BLSR_ECX + RET, b'data'))
 
+    def test_read_boot_linked_reads_g3probe6(self):
+        """KoB: G3PROBE6 adds an eboot record (6Q), 184-byte module records and an export table."""
+        image = (BLSR_ECX + RET).ljust(0x1000, b'\0')
+        module = struct.pack('<7Q', 0, 0x1000, 0, 0, 0, 0, 0) + struct.pack('<8Q', *([0] * 8)) + b'm'.ljust(64, b'\0')
+        export = struct.pack('<QII', 0, 1, 1) + b'aTSatRaLY0g'.ljust(16, b'\0')
+        data = (struct.pack('<8s6Q', b'G3PROBE6', len(image), 0, 1, 0, 0, 1) + struct.pack('<Q', 0)
+                + struct.pack('<4Q', 0, 0, 0, 0) + struct.pack('<6Q', 0x1000, 0, 0, 0, 0, 0x1000)
+                + struct.pack('<Q', 1) + module + struct.pack('<Q', 0) + struct.pack('<Q', 1) + export
+                + struct.pack('<3Q', 0, 0x1000, 5) + image)
+        segments, read = isa_rewrite.read_boot_linked(data)
+        self.assertEqual((segments, read), ([(0, 0x1000, 5)], image))
+
     def test_read_boot_linked_rejects_bad_magic_and_truncation(self):
         data = boot_linked([(RET, 0x1000, 5)])
         with self.assertRaisesRegex(ValueError, 'not a G3PROBE5 image'):

@@ -81,6 +81,22 @@ static void prune_locked(Rwlock *r, Holder *h) {
     while (*link!=h) link=&(*link)->next;
     *link=h->next; free(h);
 }
+/* Blocking acquire (deadline NULL: none). With raises left for blocked threads (runtime.h) it
+ * waits in slices and runs a pending raise in between: the holder may be a thread the game's GC
+ * stopped. */
+static int lock_native(pthread_rwlock_t *native, int writer, const struct timespec *deadline) {
+    if (!runtime_raise_sliced()) {
+        if (deadline) return writer ? pthread_rwlock_timedwrlock(native,deadline) : pthread_rwlock_timedrdlock(native,deadline);
+        return writer ? pthread_rwlock_wrlock(native) : pthread_rwlock_rdlock(native);
+    }
+    struct timespec slice;
+    for (;;) {
+        int last=runtime_raise_slice(&slice,deadline);
+        int e=writer ? pthread_rwlock_timedwrlock(native,&slice) : pthread_rwlock_timedrdlock(native,&slice);
+        if (e!=ETIMEDOUT || last) return e;
+        runtime_raise_poll();
+    }
+}
 enum Operation { READ, WRITE, TRY_READ, TRY_WRITE, TIMED_READ, TIMED_WRITE };
 static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time, uintptr_t frame) {
     if (!handle) return error(EINVAL);
@@ -113,7 +129,7 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
     if (attempt || timed) e=writer ? pthread_rwlock_trywrlock(&r->native) : pthread_rwlock_tryrdlock(&r->native);
     else {
         runtime_wait_begin(kind,r,r->name,NULL,frame);
-        e=writer ? pthread_rwlock_wrlock(&r->native) : pthread_rwlock_rdlock(&r->native);
+        e=lock_native(&r->native,writer,NULL);
         runtime_wait_end();
     }
     if (timed && e==EBUSY) {
@@ -121,7 +137,7 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
         else {
             struct timespec deadline={.tv_sec=(time_t)time->seconds,.tv_nsec=(long)time->nanoseconds};
             runtime_wait_begin(kind,r,r->name,NULL,frame);
-            e=writer ? pthread_rwlock_timedwrlock(&r->native,&deadline) : pthread_rwlock_timedrdlock(&r->native,&deadline);
+            e=lock_native(&r->native,writer,&deadline);
             runtime_wait_end();
         }
     }

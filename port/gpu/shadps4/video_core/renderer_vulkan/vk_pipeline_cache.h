@@ -156,6 +156,9 @@ public:
     /// tlg: the same load on low-priority threads while the game runs; the GPU thread takes
     /// the results a few at a time (PumpWarmUp). False when it cannot (zip archive store).
     bool StartBackgroundWarmUp();
+    /// tlg: preload_shaders (tlg_settings.h): waits, before the game starts, for the warm-up
+    /// StartBackgroundWarmUp began, pumping it on this thread; `progress(done, total)` meanwhile.
+    void FinishWarmUp(const std::function<void(u32 done, u32 total)>& progress);
     void StartOnDemand();
     void Sync();
     void ReportCompilerStats();

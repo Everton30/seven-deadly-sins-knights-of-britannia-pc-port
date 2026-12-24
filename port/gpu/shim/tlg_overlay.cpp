@@ -70,6 +70,7 @@ bool r3_down = false, l2_down = false;
 std::atomic<bool> loading{false};
 std::atomic<u32> loading_done{0}, loading_total{0};
 std::atomic<bool> loading_compile{false}; // first-run shader compilation (SetLoadingCompile)
+std::atomic<bool> loading_preload{false}; // the game waits for the shader cache (SetLoadingPreload)
 std::chrono::steady_clock::time_point loading_compile_started{};
 std::atomic<u32> background_done{0}, background_total{0};
 bool dirty = false; // settings changed while open: saved on close
@@ -385,6 +386,24 @@ void ImageTab() {
         ChoiceRow(TL("Display mode", "Modo de exibição"), s.display_mode, G::DisplayModeCount == 3 ? modes : G::DisplayModeNames.data(),
                   nullptr, G::DisplayModeCount, TL("Windowed, borderless window or exclusive fullscreen.", "Janela, janela sem borda ou tela cheia exclusiva."));
         CheckRow("VSync", s.vsync, TL("Waits for the monitor: no tearing, a little more input delay.", "Espera o monitor: sem tearing, um pouco mais de atraso de entrada."));
+        // tlg: a game that renders at the chosen size itself (Knights of Britannia: the runtime sets
+        // its back buffer, runtime_kob_loader.c); the presenter scales the image to the window.
+        if (s.render_resolution_offered) {
+            static const char* const resolution_labels[] = {
+                "720p (1280x720)", "900p (1600x900)", TL("1080p (native)", "1080p (nativa)"),
+                "1440p (2560x1440)", "1800p (3200x1800)", "4K (3840x2160)"};
+            static const int resolution_values[] = {G::ParseResolution("720p"), G::ParseResolution("900p"),
+                                                    G::ParseResolution("native"), G::ParseResolution("1440p"),
+                                                    G::ParseResolution("1800p"), G::ParseResolution("4K")};
+            ChoiceRow(TL("Render resolution", "Resolução de renderização"), s.render_resolution, resolution_labels,
+                      resolution_values, 6,
+                      TL("The size the game draws at, the HUD included. Below 1080p: more FPS, turn on \"Upscale with FSR 1\" "
+                         "(below) for a sharper enlargement. Above: a sharper image that asks more of the GPU. Applies when "
+                         "the game restarts (\"Apply and restart\" at the bottom).",
+                         "O tamanho em que o jogo desenha, com o HUD. Abaixo de 1080p: mais FPS; ligue \"Ampliar com FSR 1\" "
+                         "(abaixo) para ampliar com mais nitidez. Acima: imagem mais nítida, que exige mais da GPU. Vale "
+                         "quando o jogo reinicia (\"Aplicar e reiniciar\", no fim do menu)."));
+        }
         ImGui::EndTable();
     }
     const int iw = s.image_width, ih = s.image_height, ww = s.window_width, wh = s.window_height;
@@ -504,6 +523,11 @@ void PerformanceTab() {
                   int(G::FramesQueued.size()), TL("More frames queued: steadier FPS, slower response to input.", "Mais quadros na fila: FPS mais estável, resposta mais lenta."));
         CheckRow(TL("Compile new shaders in the background", "Compilar shaders novos em segundo plano"), s.async_shaders,
                  TL("Fewer stutters in new areas; an object or effect may appear a moment later.", "Menos engasgos em áreas novas; um objeto ou efeito pode aparecer um instante depois."));
+        CheckRow(TL("Load the shader cache before playing", "Carregar o cache de shaders antes de jogar"), s.preload_shaders,
+                 TL("At start, a loading screen waits until every shader already in the cache is ready (a few seconds), "
+                    "instead of loading them while the game runs. Takes effect on the next start.",
+                    "Na abertura, uma tela de carregamento espera todos os shaders que já estão no cache ficarem prontos "
+                    "(alguns segundos), em vez de carregar enquanto o jogo roda. Vale na próxima abertura."));
         ImGui::EndTable();
     }
     FixesSection();
@@ -643,8 +667,8 @@ void OverlayTab() {
     if (BeginRows("##about")) {
         const auto& elf = Common::ElfInfo::Instance();
         char text[160];
-        std::snprintf(text, sizeof(text), "%.*s v%.*s", int(elf.GameSerial().size()), elf.GameSerial().data(),
-                      int(elf.AppVer().size()), elf.AppVer().data());
+        std::snprintf(text, sizeof(text), "%.*s%s%.*s", int(elf.GameSerial().size()), elf.GameSerial().data(),
+                      elf.AppVer().empty() ? "" : " v", int(elf.AppVer().size()), elf.AppVer().data());
         InfoRow(TL("Game", "Jogo"), text);
         const u32 total = background_total;
         if (total) {
@@ -713,6 +737,58 @@ int RestartChanges() {
     const auto& s = TlgSettings::Get();
     return (s.render_resolution != s.startup_render_resolution) + (s.engine_fps != s.startup_engine_fps) +
            (s.deferred_readback != s.startup_deferred_readback) + (s.stale_readback != s.startup_stale_readback);
+}
+
+// "Quit game": asks for what closing the window does (tlggpu.cpp's window thread: the session
+// report, then exit code 0, a normal end for the launchers on Windows and the Steam Deck).
+void QuitGame() {
+    if (dirty) {
+        dirty = false;
+        TlgSettings::Save();
+    }
+    std::puts("Overlay: quit from the menu");
+    std::fflush(stdout);
+    SDL_Event quit{};
+    quit.type = SDL_EVENT_QUIT;
+    quit.quit.timestamp = SDL_GetTicksNS();
+    if (!SDL_PushEvent(&quit)) {
+        std::printf("Overlay: could not ask the window to close (%s)\n", SDL_GetError());
+    }
+}
+
+// The confirmation (a controller press too many must not end the game): Cancel has the focus,
+// Circle (B) cancels as well. While the game writes or reads a save, Quit waits: an exit then
+// could leave the save half written.
+constexpr const char* QuitPopupId = "###tlg_quit";
+void QuitPopup() {
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal(TL("Quit game###tlg_quit", "Sair do jogo###tlg_quit"), nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                    ImGuiWindowFlags_NoSavedSettings)) {
+        return;
+    }
+    const bool saving = progress_on || SaveClock::now() < progress_until;
+    ImGui::TextUnformatted(TL("The game closes now. What it has not saved is lost.",
+                              "O jogo fecha agora. O que ele não salvou se perde."));
+    if (saving) {
+        ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%s",
+                           TL("The game is writing or reading a save: wait for it to finish.",
+                              "O jogo está gravando ou lendo o save: espere terminar."));
+    }
+    ImGui::Spacing();
+    ImGui::BeginDisabled(saving);
+    if (ImGui::Button(TL("Quit", "Sair"))) {
+        ImGui::CloseCurrentPopup();
+        QuitGame();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const bool cancel = ImGui::Button(TL("Cancel", "Cancelar"));
+    ImGui::SetItemDefaultFocus();
+    if (cancel || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void Menu() {
@@ -791,8 +867,16 @@ void Menu() {
                                            "L / R ou Q / E: trocar de aba. As configurações ficam salvas em tlg.ini.")));
     ImGui::PopTextWrapPos();
     if (const int changes = RestartChanges()) {
-        ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%d change%s need%s a restart (unsaved progress is lost).",
-                           changes, changes == 1 ? "" : "s", changes == 1 ? "s" : "");
+        if (UiPortuguese() && changes == 1) {
+            ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f),
+                               "1 mudança precisa reiniciar o jogo (o progresso não salvo se perde).");
+        } else if (UiPortuguese()) {
+            ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f),
+                               "%d mudanças precisam reiniciar o jogo (o progresso não salvo se perde).", changes);
+        } else {
+            ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.45f, 1.0f), "%d change%s need%s a restart (unsaved progress is lost).",
+                               changes, changes == 1 ? "" : "s", changes == 1 ? "s" : "");
+        }
         ImGui::SameLine();
         ImGui::BeginDisabled(!std::getenv("TLG_RESTART_COMMAND"));
         if (ImGui::Button(TL("Apply and restart", "Aplicar e reiniciar"))) {
@@ -806,11 +890,17 @@ void Menu() {
     } else {
         ImGui::NewLine();
     }
+    // Last line: Quit game at the left (with a confirmation), Close at the right.
+    if (ImGui::Button(TL("Quit game", "Sair do jogo"))) {
+        ImGui::OpenPopup(QuitPopupId);
+    }
+    ImGui::SameLine();
     const float close_width = ImGui::CalcTextSize(TL("Close", "Fechar")).x + ImGui::GetStyle().FramePadding.x * 2;
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - close_width);
     if (ImGui::Button(TL("Close", "Fechar"))) {
         keep_open = false;
     }
+    QuitPopup();
     ImGui::End();
     if (!keep_open) {
         SetOpen(false);
@@ -1377,6 +1467,7 @@ void LoadingScreen() {
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
     const u32 done = loading_done, total = loading_total;
     const bool compile = loading_compile;
+    const bool preload = loading_preload;
     ImGui::SetWindowFontScale(1.6f);
     ImGui::TextUnformatted(compile ? TL("Compiling shaders...", "Compilando shaders...")
                            : total ? TL("Loading shader cache...", "Carregando o cache de shaders...")
@@ -1388,7 +1479,7 @@ void LoadingScreen() {
                       u32(u64(done) * 100 / total));
         ImGui::ProgressBar(float(done) / float(total), ImVec2(-1.0f, 0.0f), count);
     }
-    if (compile && total && done > 0 && done < total) {
+    if ((compile || preload) && total && done > 0 && done < total) {
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                                              loading_compile_started)
                                    .count();
@@ -1400,6 +1491,12 @@ void LoadingScreen() {
                                            "then the game runs without compiling shaders.",
                                            "Só na primeira abertura neste computador e depois de "
                                            "atualizações: depois o jogo roda sem compilar shaders.")
+                              : preload ? TL("The game starts once the shaders it already knows are loaded. "
+                                             "To start without waiting, turn off \"Load the shader cache "
+                                             "before playing\" in the port menu.",
+                                             "O jogo começa quando os shaders que ele já conhece estiverem "
+                                             "carregados. Para começar sem esperar, desligue \"Carregar o "
+                                             "cache de shaders antes de jogar\" no menu do port.")
                                       : TL("The first start after an update takes longer.",
                                            "A primeira abertura depois de uma atualização demora mais."));
     ImGui::PopTextWrapPos();
@@ -1841,6 +1938,13 @@ void SetLoadingCompile(bool compile) {
         loading_compile_started = std::chrono::steady_clock::now();
     }
     loading_compile = compile;
+}
+
+void SetLoadingPreload(bool preload) {
+    if (preload && !loading_preload) {
+        loading_compile_started = std::chrono::steady_clock::now(); // for the time left
+    }
+    loading_preload = preload;
 }
 
 void SetLoading(bool active, u32 done, u32 total) {

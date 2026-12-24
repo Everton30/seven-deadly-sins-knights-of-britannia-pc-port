@@ -271,6 +271,13 @@ static ABI int32_t msg_status(void) { return dialog_status(1); }
 static ABI int32_t msg_term(void) { return dialog_term(1); }
 static ABI int32_t msg_close(void) { return dialog_close(1); }
 static ABI int32_t msg_progress(uint32_t target, uint32_t value) { (void)value; return dialog_progress(1,target); }
+/* sceMsgDialogProgressBarSetMsg (Knights of Britannia's CommonDialog.prx): the text of the running bar. */
+static ABI int32_t msg_progress_msg(uint32_t target, const char *msg) {
+    if (dialogs[1].status!=DIALOG_RUNNING) return DIALOG_NOT_RUNNING;
+    if (target) return DIALOG_PARAM_INVALID;
+    if (msg) printf("Runtime: MsgDialog progress: %.200s\n",msg);
+    return 0;
+}
 static ABI int32_t msg_result(unsigned char *out) { return dialog_result(1,out,0); }
 /* SaveDataDialog. OrbisSaveDataDialogParam: BaseParam (48), size, mode @52, dispType @56,
  * animParam @64, items @72, userMsgParam @80, sysMsgParam @88, errorCodeParam @96,
@@ -458,6 +465,15 @@ static ABI int32_t save_result(unsigned char *out) {
 }
 static ABI int32_t save_ready(void) { return 1; }
 static ABI int32_t profile_result(void *result) { if (result) memset(result,0,4); return 0; }
+/* Knights of Britannia: the NP Toolkit 2 asks for the PS Plus (commerce) dialog's result. Offline
+ * nobody can buy or join: USER_CANCELED (1), not authorized. OrbisNpCommerceDialogResult: result,
+ * authorized (bool), reserved, userData. */
+static ABI int32_t commerce_result(unsigned char *result) {
+    if (dialogs[4].status!=DIALOG_FINISHED) return DIALOG_NOT_FINISHED;
+    if (!result) return DIALOG_ARG_NULL;
+    int32_t canceled=1; memcpy(result,&canceled,4); result[4]=0;
+    return 0;
+}
 /* ImeDialog: text typed on the keyboard into the game window (title bar shows it).
  * OrbisImeDialogParam: user, type, languages(8), enter label, method, filter,
  * option, max length, char16 buffer, position, alignment, placeholder, title. */
@@ -755,7 +771,8 @@ static const RuntimeExport exports[]={
     {"sceSaveDataDialogIsReadyToDisplay",save_ready},
     {"sceNpProfileDialogInitialize",profile_init}, {"sceNpProfileDialogOpen",profile_open},
     {"sceNpProfileDialogUpdateStatus",profile_status}, {"sceNpProfileDialogTerminate",profile_term},
-    {"sceNpProfileDialogGetResult",profile_result},
+    {"sceNpProfileDialogGetResult",profile_result}, {"sceNpProfileDialogOpenA",profile_open},
+    {"sceNpCommerceDialogGetResult",commerce_result}, {"sceMsgDialogProgressBarSetMsg",msg_progress_msg},
     {"sceNpCommerceDialogInitialize",commerce_init}, {"sceNpCommerceDialogOpen",commerce_open},
     {"sceNpCommerceDialogUpdateStatus",commerce_status}, {"sceNpCommerceDialogTerminate",commerce_term},
     {"sceImeDialogInit",ime_init}, {"sceImeDialogGetStatus",ime_status}, {"sceImeDialogGetResult",ime_result},

@@ -35,6 +35,8 @@ int main() {
     assert(G::ParseDisplayMode("borderless") == G::Borderless && G::ParseDisplayMode("bogus") == G::Windowed);
     assert(G::ParseFpsLimit(240) == 240 && G::ParseFpsLimit(75) == 0);
     assert(G::ParseResolution("1440p") == 3 && G::ParseResolution("8K") == 0);
+    // 900p came last, after the patches' resolutions (their indices stay).
+    assert(G::ParseResolution("900p") == 6 && G::Resolutions[G::ParseResolution("4K")] == "4K");
     assert(G::ParseEngineFps(240) == 240 && G::ParseEngineFps(90) == 120);
     assert(G::ParseFramesQueued(2) == 2 && G::ParseFramesQueued(0) == 0 && G::ParseFramesQueued(5) == 1);
     assert(G::ParseRcasStrength(100) == 100 && G::ParseRcasStrength(101) == 75 && G::ParseRcasStrength(-1) == 75);
@@ -104,6 +106,25 @@ int main() {
     assert(v.display_mode == G::Windowed && v.fps_limit == 0 && v.render_resolution == 0 && v.engine_fps == 120);
     assert(v.rcas_strength == 75 && v.frames_queued == 1);
     assert(v.async_shaders);
+    // Knights of Britannia's render resolution and shader preload (startup options).
+    {
+        std::ofstream out(path);
+        out << "render_resolution=900p\npreload_shaders=1\n";
+    }
+    SetEnv("TLG_PRELOAD_SHADERS", "");
+    TlgSettings::Load();
+    assert(v.render_resolution == 6 && v.startup_render_resolution == 6 && v.preload_shaders);
+    assert(!v.render_resolution_offered); // the game says so (tlggpu_render_resolution_offered)
+    TlgSettings::Save();
+    {
+        const std::string kept = Read(path);
+        assert(kept.find("render_resolution=900p\n") != std::string::npos);
+        assert(kept.find("preload_shaders=1\n") != std::string::npos);
+    }
+    SetEnv("TLG_PRELOAD_SHADERS", "0"); // the launcher's choice wins over tlg.ini
+    TlgSettings::Load();
+    assert(!v.preload_shaders);
+    SetEnv("TLG_PRELOAD_SHADERS", "");
     {
         std::ofstream out(path);
         out << "cheat_double_jumps=1\ncheat_very_hard=1\n";

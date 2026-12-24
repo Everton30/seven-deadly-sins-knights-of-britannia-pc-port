@@ -90,6 +90,19 @@ static void releasing(GuestMutex *m) {
 }
 /* A contended lock marks the wait (the uncontended path only adds the trylock). An error-check
  * mutex the caller holds fails the trylock with EBUSY and the lock with EDEADLK, as before. */
+/* Blocking lock of a guest mutex. With raises left for blocked threads (runtime.h) it waits in
+ * slices and runs a pending raise in between: the holder may be a thread the game's GC stopped. */
+static int lock_native(pthread_mutex_t *native) {
+    if (!runtime_raise_sliced()) return pthread_mutex_lock(native);
+    struct timespec slice;
+    int r;
+    do {
+        runtime_raise_slice(&slice, NULL);
+        r = pthread_mutex_timedlock(native, &slice);
+        if (r == ETIMEDOUT) runtime_raise_poll();
+    } while (r == ETIMEDOUT);
+    return r;
+}
 static int32_t lock_mutex(GuestMutex **mutex, uintptr_t frame) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
@@ -97,7 +110,7 @@ static int32_t lock_mutex(GuestMutex **mutex, uintptr_t frame) {
     int r = pthread_mutex_trylock(&m->native);
     if (r == EBUSY) {
         runtime_wait_begin("mutex", m, m->name, (const void *const *)&m->owner, frame);
-        r = pthread_mutex_lock(&m->native);
+        r = lock_native(&m->native);
         runtime_wait_end();
     }
     e = orbis_error(r);
@@ -147,7 +160,17 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     GuestMutex *m = *mutex;
     runtime_wait_begin("mutex (timed)", m, m->name, (const void *const *)&m->owner, frame);
-    e = timed_error(pthread_mutex_timedlock(&m->native, &end));
+    int r;
+    if (runtime_raise_sliced()) {
+        struct timespec slice;
+        for (;;) {
+            int last = runtime_raise_slice(&slice, &end);
+            r = pthread_mutex_timedlock(&m->native, &slice);
+            if (r != ETIMEDOUT || last) break;
+            runtime_raise_poll();
+        }
+    } else r = pthread_mutex_timedlock(&m->native, &end);
+    e = timed_error(r);
     runtime_wait_end();
     if (!e) { ++locks; took(m); }
     return e;
@@ -192,7 +215,22 @@ static int wait_cond(GuestCond *c, GuestMutex *m, const struct timespec *end, ui
     unsigned depth = m->depth;
     m->owner = NULL; m->depth = 0;
     runtime_wait_begin(end ? "condition variable (timed)" : "condition variable", c, c->name, NULL, frame);
-    int r = end ? pthread_cond_timedwait(&c->native, &m->native, end) : pthread_cond_wait(&c->native, &m->native);
+    int r;
+    if (runtime_raise_sliced()) {
+        /* Raises left for blocked threads (runtime.h): one slice, then back to the caller as a
+         * spurious wakeup, which it must expect (waiting again here could miss a signal sent
+         * between two slices). A pending raise runs first, with the mutex released. */
+        struct timespec slice;
+        int last = runtime_raise_slice(&slice, end);
+        r = pthread_cond_timedwait(&c->native, &m->native, &slice);
+        if (r == ETIMEDOUT && !last) r = 0;
+        if (runtime_raise_pending()) {
+            pthread_mutex_unlock(&m->native);
+            runtime_raise_poll();
+            int relock = lock_native(&m->native);
+            if (relock) { fprintf(stderr, "STOP: mutex relock after a raise failed (%d)\n", relock); exit(21); }
+        }
+    } else r = end ? pthread_cond_timedwait(&c->native, &m->native, end) : pthread_cond_wait(&c->native, &m->native);
     runtime_wait_end();
     m->owner = owner; m->depth = depth;
     return r;
@@ -260,7 +298,14 @@ static ABI int32_t condattr_destroy(void **attr) {
     if (!attr || !*attr) return (int32_t)0x80020016;
     free(*attr); *attr=NULL; return 0;
 }
+/* KoB (Mono, Unity player): the POSIX names of the attribute calls above. */
+static ABI int32_t posix_attr_protocol(GuestAttr **attr,int protocol) { return posix_result(attr_protocol(attr,protocol)); }
+static ABI int32_t posix_condattr_init(void **attr) { return posix_result(condattr_init(attr)); }
+static ABI int32_t posix_condattr_destroy(void **attr) { return posix_result(condattr_destroy(attr)); }
 uintptr_t runtime_mutex_resolve(const char *name) {
+    if (!strcmp(name,"5txKfcMUAok#libkernel")) return (uintptr_t)posix_attr_protocol;
+    if (!strcmp(name,"mKoTx03HRWA#libkernel")) return (uintptr_t)posix_condattr_init;
+    if (!strcmp(name,"dJcuQVn6-Iw#libkernel")) return (uintptr_t)posix_condattr_destroy;
     if (!strcmp(name,"m5-2bsNfv7s#libkernel")) return (uintptr_t)condattr_init;
     if (!strcmp(name,"waPcxYiR3WA#libkernel")) return (uintptr_t)condattr_destroy;
     if (!strcmp(name,"0TyVk4MSLt0#libkernel")) return (uintptr_t)posix_cond_init;

@@ -79,6 +79,11 @@ struct Values {
     /// object vanished for a frame (grey flashes when the camera turns). Measured in the city with the
     /// first-run cache: 0 skipped draws against 85, same FPS, better worst frame (67 ms against 117).
     std::atomic<bool> async_shaders{false};
+    /// tlg: at start, the game waits behind the loading screen until the background warm-up of the
+    /// shader cache is over (vk_presenter.cpp), instead of loading it while the game runs. Read at
+    /// start (TLG_PRELOAD_SHADERS wins); off by default, the Knights of Britannia launcher turns
+    /// it on unless tlg.ini says preload_shaders=0.
+    std::atomic<bool> preload_shaders{false};
     std::atomic<bool> fsr1{false};
     std::atomic<bool> rcas{true};
     std::atomic<int> rcas_strength{75};
@@ -97,6 +102,9 @@ struct Values {
     std::atomic<int> frames_queued{1};
     // Startup: run.py turns them into patches and environment variables; "Apply and restart".
     std::atomic<int> render_resolution{0};
+    /// tlg: the game renders at render_resolution itself (Knights of Britannia: the runtime sets
+    /// the Unity player's back buffer width, runtime_kob_loader.c): the menu offers the choice.
+    std::atomic<bool> render_resolution_offered{false};
     std::atomic<int> engine_fps{120};
     std::atomic<bool> deferred_readback{true};
     std::atomic<bool> stale_readback{false};

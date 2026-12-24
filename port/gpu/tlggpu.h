@@ -93,6 +93,12 @@ typedef struct { uint64_t submitted, shown, presented, vblanks, faults_in_progre
 void tlggpu_frame_counters(TlgGpuFrameCounters *out);
 /* The game opened a file (guest path): feeds the region trace (TLG_REGION_TRACE=1, gpu/shim/tlg_region.h). */
 void tlggpu_note_open(const char *guest_path);
+/* Render resolution chosen in the menu (tlg.ini render_resolution), as read at start: "native",
+ * "480p", "720p", "900p", "1440p", "1800p" or "4K". A game that can render at it applies it
+ * (Knights of Britannia: src/runtime_kob_loader.c) and calls tlggpu_render_resolution_offered(1),
+ * so the menu offers the choice. */
+const char *tlggpu_render_resolution(void);
+void tlggpu_render_resolution_offered(int offered);
 /* Touchpad mode of the mouse (runtime_pad.c): while active, a small touchpad with the virtual
  * finger is drawn in the corner (x, y: 0..1 over the pad; touching: the game sees the finger;
  * clicking: the pad is pressed). */

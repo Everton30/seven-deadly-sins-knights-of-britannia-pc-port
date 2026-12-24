@@ -77,6 +77,8 @@ uintptr_t runtime_gr2_font_resolve(const char *name);
 uintptr_t runtime_gr2_json_resolve(const char *name);
 uintptr_t runtime_infamous_resolve(const char *name);
 uintptr_t runtime_gr2_audio3d_resolve(const char *name);
+/* Knights of Britannia (runtime_kob*.c). */
+uintptr_t runtime_kob_resolve(const char *name);
 void runtime_gr2_audio3d_report(void);
 void runtime_file_report(void);
 void runtime_file_configure(const char *app0, const char *user);
@@ -203,4 +205,72 @@ int runtime_freeze_step(FreezeMonitor *m, uint64_t frames, uint64_t now_ms);
 void runtime_freeze_start(uintptr_t image, uint64_t image_size, unsigned seconds);
 /* Writes a report now (every thread: name, wait, RIP and frame chain) to out. */
 void runtime_freeze_report(FILE *out, const char *head);
+
+/* ---- Game modules loaded at run time (KoB: Mono plugins; link_modules.py G3PROBE6) ----
+ * Entry 0 is the eboot, entry i+1 the linked module i of the image. Addresses are absolute. */
+typedef struct RuntimeModule {
+    char name[64];              /* path in the game folder: "eboot.bin", "Media/Plugins/x.prx" */
+    uintptr_t base;
+    uint64_t size;
+    uintptr_t init;             /* module entry (DT_INIT), called as init(args, argp, NULL); 0: none */
+    uintptr_t eh_frame_hdr, eh_frame;
+    uint64_t eh_frame_size;
+    uintptr_t seg0;             /* first loadable segment */
+    uint64_t seg0_size;
+    uint64_t deps;              /* bit i: entry i is started first */
+    int lazy;                   /* started by sceKernelLoadStartModule, not at boot */
+} RuntimeModule;
+typedef struct RuntimeModuleExport {
+    uintptr_t address;
+    uint32_t module;            /* registry entry */
+    uint32_t kind;              /* 1 function, 2 data (link_modules.py) */
+    char nid[16];               /* 11 characters and NUL */
+} RuntimeModuleExport;
+/* Copies the tables; called by the probe before any module starts. */
+void runtime_modules_register(const RuntimeModule *modules, size_t count,
+                              const RuntimeModuleExport *exports, size_t export_count);
+/* The probe started entry `index` at boot; `result` is what its entry returned. */
+void runtime_module_started(size_t index, int result);
+/* Starts on-demand modules now: "1" all, else a list of file names (TLG_PRELOAD_MODULES). */
+void runtime_modules_preload(const char *list);
+/* Name of the registry entry holding address (NULL: none) and the offset in it. */
+const char *runtime_module_of(uintptr_t address, uint64_t *offset);
+
+/* ---- Guest exception handlers (sceKernelInstallExceptionHandler; runtime_kob_signal.c) ----
+ * A fault in guest code that the runtime did not resolve itself (GPU page tracking, recovery
+ * points, ISA sites) is offered to the game's handler. Returns 1 when the handler ran: the
+ * context may have been changed and execution continues from it. */
+#ifdef _WIN32
+int runtime_guest_exception(void *exception_pointers);
+#else
+int runtime_guest_fault(int host_signal, void *siginfo, void *ucontext);
+#endif
+
+/* ---- Thread pieces the game's Mono needs (runtime_thread.c) ---- */
+/* Bounds of the calling thread's guest stack (the probe runs the guest main thread on its own). */
+void runtime_thread_set_stack(void *low, uint64_t size);
+/* Called on the guest thread by pthread_exit before its frames are dropped (cleanup handlers). */
+void runtime_set_thread_exit_hook(void (*hook)(void));
+/* OS thread id and host pthread_t (copied to host_pthread) of a live guest thread; 0: none. */
+int runtime_thread_host(const void *guest_thread, uint64_t *os_tid, void *host_pthread);
+/* Signals raised at another thread (Mono's GC stopping the world, runtime_kob_signal.c). Windows
+ * cannot interrupt a thread blocked in a wait: the raise is left in the thread's record instead,
+ * and while a runner is set the runtime's blocking waits wake up every RUNTIME_RAISE_SLICE_MS to
+ * run it (runtime_raise_poll) with their own locks released. Without a runner (Linux, where a
+ * host signal interrupts the wait, and the other games) the waits block as before. */
+#define RUNTIME_RAISE_SLICE_MS 10
+struct timespec;
+void runtime_raise_set_runner(void (*runner)(void));
+int runtime_raise_sliced(void);
+/* Runs this thread's pending raise, if any: 1 when it ran. Call it holding no runtime lock. */
+int runtime_raise_poll(void);
+/* 1 when this thread has a raise waiting (so a wait releases its locks only when needed). */
+int runtime_raise_pending(void);
+/* The pending flag of a guest thread (records are never freed); NULL: not a live guest thread. */
+int32_t *runtime_raise_flag(const void *guest_thread);
+/* Deadline of the next slice on CLOCK_REALTIME (the clock of the runtime's timed waits): now plus
+ * the slice, or `end` when that comes first (then 1 is returned: a timeout there is the caller's). */
+int runtime_raise_slice(struct timespec *slice, const struct timespec *end);
+/* Sleeps ns nanoseconds in slices, running pending raises in between (one sleep without a runner). */
+void runtime_raise_sleep_ns(uint64_t ns);
 #endif

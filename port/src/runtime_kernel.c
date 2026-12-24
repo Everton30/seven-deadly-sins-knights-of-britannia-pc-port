@@ -123,7 +123,7 @@ static int sleep_ns(uint64_t ns,uintptr_t frame) {
     int e=0;
     runtime_wait_begin("sleep",(const void *)(uintptr_t)(ns/1000),NULL,NULL,frame); /* object: microseconds */
 #ifdef _WIN32
-    compat_sleep_ns(ns);
+    runtime_raise_sleep_ns(ns); /* in slices when raises are left for blocked threads */
 #else
     struct timespec t={.tv_sec=(time_t)(ns/1000000000),.tv_nsec=(long)(ns%1000000000)};
     while (nanosleep(&t,&t)) if (errno!=EINTR) { e=errno; break; }

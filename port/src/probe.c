@@ -38,7 +38,13 @@ static char (*names)[128];
 static uint64_t import_count;
 static unsigned char *image;
 static size_t page_size;
-typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
+typedef struct {
+    uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module;
+    /* G3PROBE6 (KoB): game path, started on demand, dependencies (registry bits: 0 is the eboot,
+     * m+1 linked module m) and the unwind tables. */
+    uint64_t fini, lazy, deps, eh_frame_hdr, eh_frame, eh_frame_size, seg0, seg0_size;
+    char name[64];
+} LinkedModule;
 static LinkedModule modules[16];
 static uint64_t module_count;
 static int entered_game;
@@ -94,7 +100,8 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     uintptr_t caller=(uintptr_t)__builtin_return_address(0)-(uintptr_t)image;
     for (uint64_t m=0;m<module_count;++m)
         if (caller>=modules[m].base && caller-modules[m].base<modules[m].size)
-            printf("Caller in linked module %" PRIu64 " (%s): +0x%" PRIxPTR "\n",m,m==0 ? "libc.prx" : "system module",caller-modules[m].base);
+            printf("Caller in linked module %" PRIu64 " (%s): +0x%" PRIxPTR "\n",m,
+                   modules[m].name[0] ? modules[m].name : m==0 ? "libc.prx" : "system module",caller-modules[m].base);
     runtime_report();
     puts(entered_game ? "Original guest entry instructions executed; game initialization is incomplete." :
                         "Native libc initialization is incomplete; game entry has not run.");
@@ -236,6 +243,8 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
+    /* A fault in guest code the runtime did not resolve goes to the game's exception handler. */
+    if (runtime_guest_exception(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
         code==EXCEPTION_STACK_OVERFLOW || code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_DATATYPE_MISALIGNMENT) {
         /* Faults in guest code, the loader or the runtime end the process with a report; drivers
@@ -351,6 +360,9 @@ static void fault(int sig, siginfo_t *info, void *context) {
         clobber_below(context);
         return;
     }
+    /* A fault in guest code the runtime did not resolve goes to the game's exception handler
+     * (sceKernelInstallExceptionHandler: Mono turns null references into exceptions). */
+    if (sig != SIGTRAP && runtime_guest_fault(sig, info, context)) return;
     /* The process is terminating: dladdr/snprintf are acceptable here. */
     ucontext_t *uc = context;
     uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
@@ -1078,7 +1090,7 @@ int main(int argc, char **argv) {
     FILE *f = fopen(argv[1], "rb");
     if (!f) fail("cannot open boot file; run prepare.py first");
     char magic[8];
-    if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, "G3PROBE1", 8) && memcmp(magic, "G3PROBE2", 8) && memcmp(magic,"G3PROBE3",8) && memcmp(magic,"G3PROBE4",8) && memcmp(magic,"G3PROBE5",8))) fail("bad boot file signature");
+    if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, "G3PROBE1", 8) && memcmp(magic, "G3PROBE2", 8) && memcmp(magic,"G3PROBE3",8) && memcmp(magic,"G3PROBE4",8) && memcmp(magic,"G3PROBE5",8) && memcmp(magic,"G3PROBE6",8))) fail("bad boot file signature");
     uint64_t size = read64(f), entry = read64(f), ns = read64(f), nr = read64(f);
     import_count = read64(f);
     uint64_t capabilities = memcmp(magic, "G3PROBE1", 8) ? read64(f) : 0;
@@ -1088,7 +1100,11 @@ int main(int argc, char **argv) {
     boot_step("runtime started");
     if (!size || size > 512*1024*1024 || entry >= size || !ns || ns > 64 || nr > 1000000 || import_count > 100000)
         fail("boot file limits exceeded");
-    int multi=!memcmp(magic,"G3PROBE5",8);
+    int v6=!memcmp(magic,"G3PROBE6",8);
+    int multi=!memcmp(magic,"G3PROBE5",8) || v6;
+    uint64_t eboot_info[6]={0}; /* G3PROBE6: eboot size, eh_frame_hdr, eh_frame, eh_frame size, first segment */
+    RuntimeModuleExport *module_exports=NULL;
+    uint64_t module_export_count=0;
     int linked=!memcmp(magic,"G3PROBE3",8) || !memcmp(magic,"G3PROBE4",8) || multi;
     int native_libc=linked && !strict_imports && (capabilities&1);
     uint64_t main_tls[4]={0};
@@ -1100,12 +1116,19 @@ int main(int argc, char **argv) {
         /* G3PROBE5: procparam, eboot TLS, module table, bindings (link_modules.py). */
         procparam=read64(f);
         for (int i=0;i<4;++i) main_tls[i]=read64(f);
+        if (v6) for (int i=0;i<6;++i) eboot_info[i]=read64(f);
         module_count=read64(f);
         if (!module_count || module_count>sizeof(modules)/sizeof(*modules)) fail("invalid module count");
         for (uint64_t m=0;m<module_count;++m) {
             LinkedModule *x=&modules[m];
             x->base=read64(f); x->size=read64(f); x->init=read64(f); x->tls_address=read64(f);
             x->tls_memsz=read64(f); x->tls_filesz=read64(f); x->tls_module=read64(f);
+            if (v6) {
+                x->fini=read64(f); x->lazy=read64(f); x->deps=read64(f); x->eh_frame_hdr=read64(f);
+                x->eh_frame=read64(f); x->eh_frame_size=read64(f); x->seg0=read64(f); x->seg0_size=read64(f);
+                if (fread(x->name,1,sizeof(x->name),f)!=sizeof(x->name) || !memchr(x->name,0,sizeof(x->name)))
+                    fail("invalid module name");
+            }
         }
         nb=read64(f);
     } else if (linked) {
@@ -1135,6 +1158,30 @@ int main(int argc, char **argv) {
                 if (address>=modules[m].base && address-modules[m].base<modules[m].size) inside=1;
             if (index>=import_count || !inside || (kind!=1 && kind!=2) || bindings[index]) fail("invalid native binding");
             bindings[index]=address; binding_kinds[index]=kind;
+        }
+        if (v6) {
+            /* Module checks of G3PROBE6, then the exports sceKernelDlsym looks up. */
+            if (!eboot_info[0] || eboot_info[0]>size) fail("invalid eboot metadata");
+            for (uint64_t m=0;m<module_count;++m) {
+                const LinkedModule *x=&modules[m];
+                if (x->lazy>1 || (x->deps>>(module_count+1)) || x->eh_frame_hdr>=size || x->eh_frame>=size ||
+                    x->eh_frame_size>size || x->seg0>=size || x->seg0_size>size-x->seg0 || !x->name[0])
+                    fail("invalid module registry metadata");
+            }
+            module_export_count=read64(f);
+            if (module_export_count>1000000) fail("invalid export count");
+            module_exports=calloc(module_export_count ? module_export_count : 1,sizeof(*module_exports));
+            if (!module_exports) fail("allocation failed");
+            for (uint64_t i=0;i<module_export_count;++i) {
+                RuntimeModuleExport *e=&module_exports[i];
+                e->address=(uintptr_t)read64(f);
+                uint64_t packed=read64(f);
+                e->module=(uint32_t)packed; e->kind=(uint32_t)(packed>>32);
+                if (fread(e->nid,1,sizeof(e->nid),f)!=sizeof(e->nid) || !memchr(e->nid,0,sizeof(e->nid)) ||
+                    !e->module || e->module>module_count || (e->kind!=1 && e->kind!=2) ||
+                    e->address<modules[e->module-1].base || e->address-modules[e->module-1].base>=modules[e->module-1].size)
+                    fail("invalid module export");
+            }
         }
     }
     Segment *segments = calloc(ns, sizeof(*segments));
@@ -1208,6 +1255,13 @@ int main(int argc, char **argv) {
         uint32_t attributes=0;
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
+        /* An ideographic space ("Sins<U+3000>Knights"): the menu's font has none, a plain one. */
+        for (char *s=title; (s=strstr(s,"\xe3\x80\x80"))!=NULL; ++s) { *s=' '; memmove(s+1,s+3,strlen(s+3)+1); }
+        {   /* TLG_WINDOW_TITLE_SUFFIX (KOB_ too): after the game's title, e.g. the port's author. */
+            const char *suffix=getenv("TLG_WINDOW_TITLE_SUFFIX");
+            const size_t used=strlen(title);
+            if (suffix && *suffix && used<sizeof(title)-1) snprintf(title+used,sizeof(title)-used,"%s",suffix);
+        }
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
         uint64_t sdk=0;
@@ -1333,14 +1387,51 @@ int main(int argc, char **argv) {
         runtime_set_main_tls(image+main_tls[0],main_tls[1],main_tls[2],main_tls[3]);
         runtime_thread_attach_main();
         runtime_set_procparam(image+procparam);
-        /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
+        {   /* Module registry (sceKernelLoadStartModule, sceKernelDlsym, unwinding, fault reports):
+             * entry 0 is the eboot, m+1 the linked module m. */
+            RuntimeModule registry[sizeof(modules)/sizeof(*modules)+1];
+            memset(registry,0,sizeof(registry));
+            snprintf(registry[0].name,sizeof(registry[0].name),"eboot.bin");
+            registry[0].base=(uintptr_t)image;
+            registry[0].size=eboot_info[0] ? eboot_info[0] : (module_count ? modules[0].base : size);
+            if (eboot_info[1]) {
+                registry[0].eh_frame_hdr=(uintptr_t)(image+eboot_info[1]);
+                registry[0].eh_frame=(uintptr_t)(image+eboot_info[2]); registry[0].eh_frame_size=eboot_info[3];
+            }
+            registry[0].seg0=(uintptr_t)(image+eboot_info[4]); registry[0].seg0_size=eboot_info[5];
+            for (uint64_t m=0;m<module_count;++m) {
+                RuntimeModule *r=&registry[m+1];
+                const LinkedModule *x=&modules[m];
+                if (x->name[0]) snprintf(r->name,sizeof(r->name),"%s",x->name);
+                else snprintf(r->name,sizeof(r->name),"%s",m==0 ? "sce_module/libc.prx" : "linked module");
+                r->base=(uintptr_t)(image+x->base); r->size=x->size; r->init=(uintptr_t)(image+x->init);
+                if (x->eh_frame_hdr) {
+                    r->eh_frame_hdr=(uintptr_t)(image+x->eh_frame_hdr);
+                    r->eh_frame=(uintptr_t)(image+x->eh_frame); r->eh_frame_size=x->eh_frame_size;
+                }
+                r->seg0=(uintptr_t)(image+(x->seg0_size ? x->seg0 : x->base)); r->seg0_size=x->seg0_size ? x->seg0_size : x->size;
+                r->deps=x->deps; r->lazy=(int)x->lazy;
+            }
+            for (uint64_t i=0;i<module_export_count;++i) module_exports[i].address+=(uintptr_t)image;
+            runtime_modules_register(registry,(size_t)module_count+1,module_exports,(size_t)module_export_count);
+            free(module_exports); module_exports=NULL;
+        }
+        /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. Modules
+         * the game loads itself (sceKernelLoadStartModule) start then, after theirs. */
         for (uint64_t m=0;m<module_count;++m) {
-            printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);
+            if (modules[m].lazy) {
+                printf("Linked module %" PRIu64 " (%s) starts when the game loads it\n",m,modules[m].name);
+                continue;
+            }
+            printf("Starting linked module %" PRIu64 "%s%s%s at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,
+                   modules[m].name[0] ? " (" : "",modules[m].name,modules[m].name[0] ? ")" : "",modules[m].init,nb);
             typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
             int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
             printf("Module %" PRIu64 " initializer returned %d\n",m,result);
             if (result) fail("module initializer failed");
+            runtime_module_started((size_t)m+1,result);
         }
+        { const char *preload=getenv("TLG_PRELOAD_MODULES"); if (preload && *preload && strcmp(preload,"0")) runtime_modules_preload(preload); }
     }
     {   /* TLG_FREEZE_REPORT_SECONDS (default 10, 0 = off): no new frame for that long writes
          * every thread's wait, RIP and frames to the log (runtime_freeze.c). Needs the GPU. */
@@ -1366,6 +1457,7 @@ int main(int argc, char **argv) {
     enum { MAIN_STACK=8*1024*1024 };
     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
     if (!stack) fail("cannot allocate guest main stack");
+    runtime_thread_set_stack(stack,MAIN_STACK); /* the bounds Mono's GC scans */
     clobber_thread_init();
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
 #endif

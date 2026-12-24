@@ -36,8 +36,9 @@ if [[ -z ${PYTHON:-} ]]; then
     fi
 fi
 if [[ -z ${PYTHON:-} ]]; then echo 'Install Python 3 or set PYTHON.' >&2; exit 1; fi
-# TLG_GAME_DIR: the game's folder (eboot.bin, sce_module, ...); default game/CUSA00223, as in the launcher.
-game=${TLG_GAME_DIR:-../game/CUSA00223}
+# TLG_GAME_DIR (or KOB_GAME_DIR): the game's folder (eboot.bin, sce_module, Media, ...);
+# default ../game/CUSA08054.
+game=${KOB_GAME_DIR:-${TLG_GAME_DIR:-../game/CUSA08054}}
 if [[ ! -f $game/eboot.bin ]]; then echo "No eboot.bin in $game (set TLG_GAME_DIR)." >&2; exit 1; fi
 original_game=$game
 game=$("$PYTHON" scripts/mods.py "$game" --out "$out" \
@@ -49,8 +50,9 @@ if [[ $game != "$(realpath "$original_game")" ]]; then
     trap '"$PYTHON" -c '\''import shutil,sys; shutil.rmtree(sys.argv[1])'\'' "$mod_game"' EXIT
 fi
 "$PYTHON" scripts/prepare.py "$game" --out "$out"
-"$PYTHON" scripts/link_libc.py "$game" --out "$out"
-"$PYTHON" scripts/link_modules.py "$game" --out "$out"
+# Knights of Britannia: every module of the game in one image, the plugins started on demand
+# (link_kob.py; link_libc.py is the single-module linker of older ports and is not needed).
+"$PYTHON" scripts/link_kob.py "$game" --out "$out"
 "$PYTHON" scripts/content_profile.py "$game" --out "$out" --sku "${TLG_CONTENT_SKU:-full}"
 # TLG_PATCHES adds patch names ("a;b") to the game's built-in patch file.
 "$PYTHON" scripts/patches.py --out "$out" --extra "${TLG_PATCHES:-}" --game-dir "$game"     --patches-dir "${TLG_PATCHES_DIR:-$data/patches}" --patches-config "${TLG_PATCHES_CONFIG:-$data/patches.json}"
@@ -65,7 +67,21 @@ else
     bash build.sh
     probe=out/tlg-probe
 fi
-probe_args=("$out/boot-linked.bin" --content-profile "$out/content.bin" --patches "$out/patches.bin" --app0 "$game" --user "${TLG_USER_DIR:-$data/user}" --timeout "${TLG_TIMEOUT:-0}" "$@")
+# Instruction sets this CPU lacks (Intel: AMD's SSE4A, which Knights of Britannia uses in 2 places;
+# older CPUs: MOVBE, BMI1, LZCNT, F16C): the game's code is rewritten for them, as run.py does
+# (scripts/isa_rewrite.py needs `pip install iced-x86==1.21.0`). KOB_ISA_REWRITE/TLG_ISA_REWRITE=0 never,
+# =1 always (tests).
+isa_args=()
+isa_policy=${KOB_ISA_REWRITE:-${TLG_ISA_REWRITE:-}}
+missing_sets=$("$probe" --cpu-features 2>/dev/null | sed -n 's/^CPU: missing //p' || true)
+if [[ $isa_policy != 0 && ( -n $missing_sets || -n $isa_policy ) ]]; then
+    if "$PYTHON" scripts/isa_rewrite.py "$out/boot-linked.bin" --out "$out"; then
+        isa_args=(--isa-rewrite "$out/isa-rewrite.bin")
+    else
+        echo "ISA rewrite failed (CPU lacks: ${missing_sets:-none}); the game stops where it needs it" >&2
+    fi
+fi
+probe_args=("$out/boot-linked.bin" --content-profile "$out/content.bin" --patches "$out/patches.bin" --app0 "$game" --user "${TLG_USER_DIR:-$data/user}" --timeout "${TLG_TIMEOUT:-0}" "${isa_args[@]}" "$@")
 if [[ -n ${mod_game:-} ]]; then
     "$probe" "${probe_args[@]}" &
     mod_pid=$!

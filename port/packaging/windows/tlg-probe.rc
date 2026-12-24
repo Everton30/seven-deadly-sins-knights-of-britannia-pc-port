@@ -1,0 +1,29 @@
+#include <winuser.h>
+#include <winver.h>
+// Knights of Britannia PC: the manifest (UTF-8 paths, long paths, DPI awareness) and version info.
+// No icon yet (tlg_pc's "1 ICON" line): the port has no original art, and the game window already
+// shows the dump's sce_sys/icon0.png, which run.py converts at start (TLG_WINDOW_ICON).
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "tlg-probe.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Everton1989"
+            VALUE "FileDescription", "Knights of Britannia PC - Everton1989"
+            VALUE "ProductName", "Knights of Britannia PC"
+            VALUE "FileVersion", "0.1.0"
+            VALUE "ProductVersion", "0.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

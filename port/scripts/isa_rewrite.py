@@ -11,7 +11,7 @@ their XMM/YMM numbers in dst/src1, the vector size in bytes (16 or 32) in width 
 the VCVTPS2PH rounding immediate in imm.
 
 Usage: isa_rewrite.py out/boot-linked.bin --out out [--red-zone]
-Reads the G3PROBE5 image, scans its executable segments and writes
+Reads the G3PROBE5/6 image, scans its executable segments and writes
 <out>/isa-rewrite.bin (format G3ISA1: HEADER, then one RECORD per site). --red-zone appends the
 Windows red-zone protection section (scripts/red_zone.py, G3RZONE1; its size is the last header
 field). A table that already matches the image and the options is kept (the analysis takes seconds).
@@ -165,15 +165,20 @@ def scan_segment(code, address):
 
 
 def read_boot_linked(data):
-    """Segments (address, size, flags) and image of a G3PROBE5 file, in link_modules.py's order."""
+    """Segments (address, size, flags) and image of a G3PROBE5 or G3PROBE6 file, in
+    link_modules.py's order (G3PROBE6: eboot unwind record, 128-byte module records, exports)."""
     magic, size, entry, ns, nr, ni, flags = unpack('<8s6Q', data, 0)
-    if magic != b'G3PROBE5':
-        raise ValueError('not a G3PROBE5 image')
-    pos = 56 + 8 + 32   # header, procparam, main TLS
+    if magic not in (b'G3PROBE5', b'G3PROBE6'):
+        raise ValueError('not a G3PROBE5 image (nor G3PROBE6)')
+    v6 = magic == b'G3PROBE6'
+    pos = 56 + 8 + 32 + (48 if v6 else 0)   # header, procparam, main TLS (, eboot record)
     nmodules, = unpack('<Q', data, pos)
-    pos += 8 + nmodules * 56
+    pos += 8 + nmodules * (56 + 64 + 64 if v6 else 56)
     nbindings, = unpack('<Q', data, pos)
     pos += 8 + nbindings * 24
+    if v6:
+        nexports, = unpack('<Q', data, pos)
+        pos += 8 + nexports * 32
     segments = [unpack('<3Q', data, pos + i * 24) for i in range(ns)]
     pos += ns * 24 + ni * 128 + nr * 32
     return segments, span(data, pos, size)
